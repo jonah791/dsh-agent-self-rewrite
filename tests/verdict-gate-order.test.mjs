@@ -57,7 +57,14 @@ async function withFixture(fn, configPatch = {}) {
     mkdirSync(home, { recursive: true })
     process.env.DSH_HOME = home
     const rules = join(root, 'AGENTS.md')
-    writeFileSync(rules, '# 测试用 AGENTS\n\n<!-- self-test:start -->\n<!-- self-test:end -->\n', 'utf8')
+    // 用真实登记的标记字面量（v0.12.0 修正旧夹具的假标记：
+    // 旧夹具使用 <!-- self-test:start -->，真实写入端找不到它时会把整块追加到文件尾）。
+    writeFileSync(
+      rules,
+      '# 测试用 AGENTS\n\n<!-- dsh-agent-evolve:start -->\n<!-- dsh-agent-evolve:end -->\n\n'
+        + '<!-- dsh-agent-self-test:start -->\n<!-- dsh-agent-self-test:end -->\n',
+      'utf8',
+    )
     const dataDir = join(home, 'agent-self-test')
     mkdirSync(dataDir, { recursive: true })
     writeFileSync(join(dataDir, 'self-test.json'), JSON.stringify({

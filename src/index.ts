@@ -11,13 +11,14 @@
  * - `rewrite_hypothesis` 登记 / 细化 / 淘汰假设
  * - `rewrite_verdict`    裁决 finding 并**当场布线**（唯一写 AGENTS.md 的入口）
  * - `rewrite_evaluate`   起一代 → 派发 → 收尾 → 收尸（一个入口管完整轮）
- * - `rewrite_commit`     资源版本编辑 / 锚定 / 回滚
+ * - `rewrite_commit`     账本版本编辑 / 锚定 / 回滚（仅 candidate-prompt 可经 edit/rollback 落盘；
+ *                        AGENTS.md 的唯一实际写端是过门控的 `rewrite_verdict`）
  * - `rewrite_history`    履历：版本演进 / 分数 / 撤回记录
  *
  * @module dsh-agent-self-rewrite
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -224,8 +225,18 @@ function commitFileWrite(filePath: string, content: string, backupDir: string): 
     /* 备份是 best-effort：checkpoint 是主安全网 */
   }
   const tmp = filePath + '.tmp'
-  writeFileSync(tmp, content, 'utf8')
-  renameSync(tmp, filePath)
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, filePath)
+  } catch (err) {
+    // 失败路径尽力清理临时文件（rename 失败时 tmp 往往已写出；写 tmp 自身失败时也可能留下残片）。
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* tmp 不存在 / 已不可删：保留原始写入错误，不掩盖它 */
+    }
+    throw err
+  }
 }
 
 /** 写入结果的呈现文本（added / exists / replaced / 四类拒绝都当场可见） */
@@ -852,15 +863,16 @@ export function apply(ctx: Context, config: Config): void {
         const rules = store.contentOf(l, 'agent-rules')
         const candidate = args.task ?? store.contentOf(l, 'candidate-prompt')
         const parent = resolveParentAgent()
-        // 0.2.1-alpha.2（升级指南 subagent-activations §3）：startContinuable 已被移除，
-        // 改为 startActivation，且 delivery 成为必填字段。
+        // startActivation（v0.12.0 按宿主真实声明修正）：prompt / parent 位于 spec 顶层，
+        // 不再包在已不存在的 request 字段里；delivery 是必填字段。
         //   delivery: 'caller' = 只把结果交回调用方，不发父级完成通知。
         // 本工具的 spawn 是「发出去就不管」的语义——结果由后续 submit 扫描子会话判定，
         // 所以不能选 'parent'（那会凭空多出一条完成通知）。
         const started = await ctx.subagents.startActivation({
           provider: 'spawn',
           label: 'rewrite-run-' + String(gen),
-          request: { prompt: [{ type: 'text', text: buildTaskPrompt(candidate, rules) }], parent, agentOptions: undefined },
+          prompt: [{ type: 'text', text: buildTaskPrompt(candidate, rules) }],
+          parent,
           signal: exec.signal,
           delivery: 'caller',
         })
@@ -896,11 +908,11 @@ export function apply(ctx: Context, config: Config): void {
   // ---------- ⑤ rewrite_commit ----------
   ctx.tools.register(tool({
     name: 'rewrite_commit',
-    description: '资源、锚点与分支：action=edit 写新版本（**按落点落盘**——agent-rules 走标记段 + 预算裁决，candidate-prompt 走整文件）/ commit 浮动版本成为锚点 / rollback 回到最近锚点（不产生新版本号，**遍历全部落点**）/ branch 从既有版本**分叉**出新分支（主干不动 ⇒ 两条竞争性改动并存）/ branches 列出全部分支 / merge 把分支 head 认作主干浮动版本（**择一，不是合体**）/ abandon 放弃分支（保留记录）/ borrow 登记**跨线索借鉴边**（版本层从树变 DAG：一个版本可同时从多条线索学）/ lineage 查某版本的来源与被借鉴（跨线索、多跳、双向可查）。无落点的资源（composition）会**如实报「未写盘」**，不静默漂移。',
+    description: '账本资源、锚点与分支：action=edit 写新版本（仅 candidate-prompt 整文件落盘；agent-rules 的 edit 整次拒绝，AGENTS.md 规则只能经 rewrite_verdict 过门后写入）/ commit 浮动版本锚定为账本锚点（不写盘）/ rollback 回滚账本（仅 candidate-prompt 可落盘恢复，AGENTS.md 规则载体不改）/ branch 从既有版本分叉为**账本候选**（不写盘）/ branches 列出全部分支 / merge 把分支 head 认作主干浮动版本（择一，只改账本，不落盘）/ abandon 放弃分支（保留记录）/ borrow 登记跨线索借鉴边 / lineage 查来源与被借鉴。branch→merge→commit 全程只改账本，不把任何资源写到磁盘；只有 candidate-prompt 的 edit/rollback 会写盘。无落点的 composition 如实报「未写盘」。',
     parameters: {
       action: { type: 'string', required: true, description: 'edit | commit | rollback | branch | branches | merge | abandon | borrow | lineage' },
-      resource: { type: 'string', description: 'edit / branch / lineage：agent-rules | candidate-prompt（composition 无落点，会报未写盘）' },
-      newContent: { type: 'string', description: 'edit / branch：新内容全文' },
+      resource: { type: 'string', description: 'edit：仅 candidate-prompt（agent-rules 必须走 rewrite_verdict；composition 无落点）；branch / lineage：agent-rules | candidate-prompt（composition 无落点）' },
+      newContent: { type: 'string', description: 'edit（仅 candidate-prompt）/ branch（任意受支持资源，账本候选）：新内容全文' },
       note: { type: 'string', description: '说明' },
       from: { type: 'string', description: 'branch：分叉点版本号（必须是该资源**已有**的版本——不许凭空造祖先）' },
       branchId: { type: 'string', description: 'merge / abandon：分支 id（来自 branch 或 branches）' },
@@ -921,6 +933,16 @@ export function apply(ctx: Context, config: Config): void {
         if (!RESOURCE_IDS.includes(rid as ResourceId)) {
           return { text: '未知资源：' + rid + '（可用：' + RESOURCE_IDS.join(' | ') + '）' }
         }
+        if (rid === 'agent-rules') {
+          // ★ 唯一合法实际写端是 rewrite_verdict 的门控路径（finding → regression → acceptanceGate）。
+          // 在 editResource 之前整次拒绝：账本版本/active、资源快照、AGENTS.md、备份、tmp、trace 全不动。
+          return {
+            text: '⛔ **拒绝**：AGENTS.md 规则只能经 `rewrite_verdict`（finding → regression → acceptanceGate）写入；'
+              + '`rewrite_commit(edit, agent-rules)` 不再写规则，也不产生账本版本或落盘副作用。\n'
+              + '本次未修改账本、未写 AGENTS.md、未备份、未留 trace。若要提交候选规则请走 `rewrite_verdict`；'
+              + '若只是账本层的并存候选实验，可用 `rewrite_commit(action=branch, resource=agent-rules)`（只改账本、不落盘）。',
+          }
+        }
         const r = editResource(store, sinkEnv, rid as ResourceId, args.newContent, args.note ?? '')
         let wired: string
         if (r.sink !== null) {
@@ -935,17 +957,58 @@ export function apply(ctx: Context, config: Config): void {
       }
       if (action === 'commit') {
         const r = commitOrRollback(store, sinkEnv, false, args.note ?? '')
-        return { text: '已提交，新锚点 ' + r.anchor }
+        return {
+          text: '已提交账本，新锚点 ' + r.anchor + '（本次入锚：' + (r.changed.length > 0 ? r.changed.join('、') : '无') + '）'
+            + '\n未写盘：commit 只把浮动版本锚定到账本，不把任何资源写到磁盘。',
+        }
       }
       if (action === 'rollback') {
+        // 快照：commitOrRollback 会先写 ledger（清 active、记 rollbacks），随后才逐个落盘。
+        // 若任一 sink 落盘抛错，必须把账本恢复到调用前字节——不把“账本已回滚、文件却没恢复”的半状态留给调用方。
+        const ledgerBefore = existsSync(paths.ledgerFile) ? readFileSync(paths.ledgerFile) : null
         const r = commitOrRollback(store, sinkEnv, true, args.note ?? '')
+        const lines = [
+          '账本已回滚：' + (r.changed.length > 0 ? r.changed.join('、') : '无可回滚的浮动版本')
+            + '（规则锚点 ' + r.anchor + (r.rollbackFrom !== undefined ? '，原浮动 ' + r.rollbackFrom : '') + '）',
+          '规则载体：AGENTS.md 未写——agent-rules 的唯一合法实际写端是过门控的 rewrite_verdict；rollback 不会写规则文件。',
+        ]
         if (r.sinks.length > 0) {
-          const done = r.sinks.map((s) => '  [' + s.id + '] ' + applySink(s, backupsDir(paths)))
-          return {
-            text: '已回滚到锚点 ' + r.anchor + '（原 ' + String(r.rollbackFrom ?? '') + '）\n落盘：\n' + done.join('\n'),
+          const done: string[] = []
+          let failure: { id: string; reason: string } | null = null
+          for (const s of r.sinks) {
+            try {
+              done.push('  [' + s.id + '] ' + applySink(s, backupsDir(paths)))
+            } catch (err) {
+              failure = { id: s.id, reason: err instanceof Error ? err.message : String(err) }
+              break
+            }
           }
+          if (failure !== null) {
+            let ledgerLine: string
+            try {
+              if (ledgerBefore !== null) {
+                writeFileSync(paths.ledgerFile, ledgerBefore)
+              } else if (existsSync(paths.ledgerFile)) {
+                unlinkSync(paths.ledgerFile)
+              }
+              ledgerLine = '账本未回滚：已恢复回滚前的 ledger.json 字节（active / rollbacks 等原样保留）。'
+            } catch (restoreErr) {
+              ledgerLine = '账本恢复失败：' + (restoreErr instanceof Error ? restoreErr.message : String(restoreErr))
+                + '——ledger.json 可能停在已回滚状态，请人工核对。'
+            }
+            return {
+              text: '⛔ **回滚落盘失败**：[' + failure.id + '] ' + failure.reason + '\n'
+                + ledgerLine + '\n'
+                + '文件未恢复：[' + failure.id + '] 未按锚点写回，盘上目标文件保持调用前状态；未留下 .tmp。\n'
+                + (done.length > 0 ? '此前已落盘（部分）：\n' + done.join('\n') + '\n' : '')
+                + '原因：' + failure.reason,
+            }
+          }
+          lines.push('落盘（仅 candidate-prompt）：\n' + done.join('\n'))
+        } else {
+          lines.push('落盘：无（没有可落盘的 candidate-prompt 浮动版本）')
         }
-        return { text: '已回滚到锚点 ' + r.anchor + '（无可回滚的浮动版本）' }
+        return { text: lines.join('\n') }
       }
       if (action === 'branch') {
         if (args.resource === undefined || args.from === undefined || args.newContent === undefined) {
@@ -959,7 +1022,8 @@ export function apply(ctx: Context, config: Config): void {
           const r = openBranch(store, rid as ResourceId, args.from.trim(), args.newContent, args.note ?? '')
           return {
             text: '已开分支 ' + r.branchId + '（' + r.from + ' → ' + r.head + '）——主干**未动**，两条改动并存'
-              + '\n⚠ 分支不落盘：它是账本里的并存候选；合入主干（action=merge）后才走落点。',
+              + '\n⚠ 分支是**账本候选，不写盘**；后续 merge 与 commit 也只改账本，不落盘。'
+              + '\n只有 candidate-prompt 的 edit/rollback 会写文件；AGENTS.md 只由过门控的 rewrite_verdict 写。',
           }
         } catch (e) {
           return { text: '未开分支：' + (e instanceof Error ? e.message : String(e)) }
@@ -981,8 +1045,9 @@ export function apply(ctx: Context, config: Config): void {
           const r = closeBranch(store, args.branchId.trim(), kind, args.note ?? '')
           if (r.state === 'merged') {
             return {
-              text: '已合入主干：' + r.branchId + '（浮动版本 → ' + String(r.activated ?? '')
-                + '）\n⚠ 主干浮动版本已变——要落盘需再走 action=commit（或 rollback 撤回）。',
+              text: '已合入主干账本：' + r.branchId + '（浮动版本 → ' + String(r.activated ?? '') + '）'
+                + '\n⚠ 本轮只改账本，不写盘。merge 与后续 commit 都不会把任何资源写到磁盘；'
+                + '要撤回可用 rollback（同样只改账本；candidate-prompt 的 rollback 会恢复文件）。',
             }
           }
           return { text: '已放弃：' + r.branchId + '（主干未动、版本未删——放弃 ≠ 抹掉历史）' }

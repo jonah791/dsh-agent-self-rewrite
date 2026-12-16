@@ -11,15 +11,17 @@
 # dsh-agent-self-rewrite — 自改写引擎
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-self-rewrite"><img src="https://img.shields.io/badge/version-0.10.0-blue" alt="version"></a>
+  <a href="https://github.com/jonah791/dsh-agent-self-rewrite"><img src="https://img.shields.io/badge/version-0.12.0-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-333%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-364%20passed-brightgreen" alt="tests">
 </p>
 
 `AGENTS.md` 标记段的**唯一写者**：把「猜想 → 采证 → 裁决 → 写入 → 跨代验证 → 保留或回滚」做成一条有单一 owner 的闭环。
 
 替换 `dsh-agent-self-test` + `dsh-agent-evolve`。设计依据：`docs/plans/插件融合设计_自改写与蒸馏_2026-09-23.md`；权威契约见 [docs/semantic.md](docs/semantic.md)。
+
+> **v0.12.0（2026-12-16）写盘边界**：`AGENTS.md` 的唯一合法实际写端是过门控的 `rewrite_verdict`（finding → regression → acceptanceGate）。`rewrite_commit(edit, agent-rules)` 整次拒绝；`rollback`/`branch`/`merge`/`commit` 只改账本（回滚只允许 `candidate-prompt` 落盘恢复）。`candidate-prompt` 的 `edit`/`rollback` 仍真实写 `<modeltestDir>/CANDIDATE_PROMPT.md`。本边界只约束本插件工具面，不构成对通用文件工具/同用户进程的隔离。
 
 ## 快速开始
 
@@ -54,7 +56,7 @@
 | 状态聚合读侧 `src/status.ts` | 已落地 + 尸体测试 |
 | 假设与裁决 `src/hypotheses.ts` · 探针引擎 `src/probes.ts` · 账本与轮次 `src/rounds.ts` | 已落地 + 测试 |
 | 移植模块（`polarity` / `probe` / `burst` / `failure-rate` / `claim-evidence` / `cluster` / `ledger-store` / `parent` / `orphans` / `workspace-reset` / `presets` / `evaluator` / `types`） | 已移植，**零改动编译通过、零漂移全绿** |
-| 工具面 6 个（`rewrite_status` / `rewrite_hypothesis` / `rewrite_verdict` / `rewrite_evaluate` / `rewrite_commit` / `rewrite_history`） | 已落地 + **226/226 测试**（v0.6.0） |
+| 工具面 6 个（`rewrite_status` / `rewrite_hypothesis` / `rewrite_verdict` / `rewrite_evaluate` / `rewrite_commit` / `rewrite_history`） | 已落地（v0.12.0）；全量 **364/364 测试**（2026-12-16 实测；v0.6.0 时的 226/226 为历史数字） |
 
 **已挂载**（web profile）。v0.6.0 起带**使能型声明**：给 `rewrite_hypothesis(action=add)` 传 `deps` 即登记一条「**不改变即时读数、但支撑后续动作**」的改动（论文 `arXiv:2610.14625v1` §3.6 的维度失配），状态停在 `pending`（**不进 active** ⇒ 探针不采它、不污染采证链与信号面），兑现走 `action=fulfill`，未兑现在 `rewrite_status` 的**承诺面**浮出。
 
@@ -66,7 +68,7 @@
 | `rewrite_hypothesis` | 登记 / 细化 / 淘汰假设（含极性校正） | `selftest_add`（+ refine 分支） |
 | `rewrite_verdict` | 裁决 finding 并当场布线——**唯一写 `AGENTS.md` 的入口** | `selftest_review` + `evolve_edit` 的 agent-rules 分支 |
 | `rewrite_evaluate` | 起一代 → 派发 → 收尾 → 收尸（一个入口管完整轮） | `evolve_round_start` + `evolve_spawn` + `evolve_submit` + `evolve_reap` |
-| `rewrite_commit` | 提升则锚定，否则回滚 | `evolve_commit` |
+| `rewrite_commit` | 账本版本 / 锚点 / 回滚 / 分支；仅 `candidate-prompt` 的 `edit`/`rollback` 落盘；`edit agent-rules` 直接拒绝；`branch→merge→commit` 只改账本不落盘 | `evolve_commit` |
 | `rewrite_history` | 履历：版本演进 / 分数 / 撤回记录 | `evolve_ledger` 的读侧 |
 
 ## 配置（计划）
@@ -95,4 +97,4 @@ unmount 本件 → 把 `dsh-agent-self-test` / `dsh-agent-evolve` 从 `_archive/
 cd self-plugins/dsh-agent-self-rewrite && npm test
 ```
 
-**333 条用例**（2026-11-03 实测 `tests 333 / pass 333 / fail 0 / skipped 0`，25 个测试文件）。
+**364 条用例**（2026-12-16 实测 `tests 364 / pass 364 / fail 0 / skipped 0`，27 个测试文件；含 v0.12.0 新增 `rewrite-commit-contract.test.mjs` 工具级契约 12 条）。

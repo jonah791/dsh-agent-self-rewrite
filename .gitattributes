@@ -1,0 +1,5 @@
+# These two tracked TypeScript files use CRLF in the repository.
+# Declare CR-at-EOL as a line terminator (not trailing whitespace) so
+# `git diff --check` reports real whitespace errors only.
+src/index.ts whitespace=cr-at-eol
+src/rounds.ts whitespace=cr-at-eol

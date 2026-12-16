@@ -2,9 +2,10 @@
  * rounds.ts — 进化轮的账本与轮次操作（原 `dsh-agent-evolve` 的核心，迁入本件）。
  *
  * 三处与旧实现的有意差异：
- * 1. **规则写盘不在这里**——`editResource('agent-rules')` 只更新账本版本，落盘由调用方经
- *    `wiring.applyBlockSet` 完成（唯一写原语 + 预算裁决）。旧实现自己拼 `replace(/start[\s\S]*end/)`
- *    且不做预算裁决。
+ * 1. **规则写盘不在这里**——`editResource('agent-rules')` 只更新账本版本（v0.12.0 起
+ *    工具层 `rewrite_commit(edit, agent-rules)` 直接拒绝，连账本版本也不产生）；
+ *    `AGENTS.md` 的唯一合法实际写端是过门控的 `rewrite_verdict`。
+ *    旧实现自己拼 `replace(/start[\s\S]*end/)` 且不做预算裁决。
  * 2. **`extractRules` 只认本件登记的标记段**（不再散落第二份 marker 字面量）。
  * 3. 保留全部事故配套判据：派发前校验工作区（`workspaceStatus`）、提交前扫 child 终态
  *    （`scanSessionOutcome`）、跨代残留集合差（`planWorkspaceReset` / `workspaceSetDiff`）。
@@ -55,9 +56,24 @@ export interface SinkEnv {
  * 有落点的资源（**顺序即声明顺序**）。
  *
  * ⚠ `composition` **不在其中**——理由见 `sinkOf` 注释（它是「已声明未实现」，给它落点会造出第二写者）。
- * 本常量是「哪些资源会写盘」的单一真源：落盘分派、状态读数、回滚遍历都读它。
+ * 本常量是「哪些资源有落点描述」的单一真源：状态读数、账本回滚遍历读它。
+ * ⚠ 它**不是** `rewrite_commit` 的写盘授权表——那由 `commitSinkOf` 单独回答（只有 candidate-prompt）。
  */
 export const SINK_RESOURCE_IDS: readonly ResourceId[] = ['agent-rules', 'candidate-prompt']
+
+/**
+ * `rewrite_commit` 路径**唯一允许落盘**的落点（v0.12.0）。
+ *
+ * 为什么不是 `SINK_RESOURCE_IDS`：后者是“落点描述表”，同时给状态读数
+ * （`artifactsOf` 要报 AGENTS.md 字节预算）与账本回滚遍历用。这里答的是另一个问题——
+ * **这条写入路径有没有资格写盘**。`agent-rules` 不在其中：
+ * `AGENTS.md` 的唯一合法实际写端是过门控的 `rewrite_verdict`；
+ * `rewrite_commit` 的 edit/rollback 都不能把规则文本写回盘上。
+ */
+export function commitSinkOf(env: SinkEnv, resource: ResourceId, content: string): ResourceSink | null {
+  if (resource === 'candidate-prompt') return sinkOf(env, resource, content)
+  return null
+}
 
 /**
  * 落点表（**单一真源**）：每个资源「写到哪里、怎么写、有没有上限」只在这里声明一次。
@@ -190,7 +206,13 @@ export interface EditResult {
   readonly sink: ResourceSink | null
 }
 
-/** 编辑资源：新版本 + diff 留痕；**不落盘**（落盘归调用方，按返回的 `sink` 走唯一写原语） */
+/**
+ * 编辑资源：新版本 + diff 留痕；**不落盘**。
+ *
+ * ⚠ v0.12.0 起工具层 `rewrite_commit(edit)` 只允许 `candidate-prompt`（及无落点的 composition）到达这里；
+ * `agent-rules` 在调用前整次拒绝。低层仍返回 `sink` 作为落点描述供测试/读数，但它**不是** commit 写盘授权；
+ * commit 路径的落盘资格由 `commitSinkOf` 单独回答（只有 candidate-prompt）。
+ */
 export function editResource(store: EvolveStore, env: SinkEnv, resource: ResourceId, newContent: string, note: string): EditResult {
   const l = store.ensureLedger()
   const version = store.addVersion(l, resource, newContent, note)
@@ -211,7 +233,13 @@ export interface CommitResult {
   readonly anchor: string
   readonly rollbackFrom?: string
   /**
-   * 需要重写盘上的落点（版本变了）——**每个资源一个**。
+   * 本次真正发生账本变化的资源（commit：新锚定的 floating；rollback：被清掉的 floating）。
+   * 调用方据此如实报告“账本变了什么”，不把“零 sink”误报成“什么都没回滚”。
+   */
+  readonly changed: readonly ResourceId[]
+  /**
+   * 需要重写盘上的落点（版本变了）——**只允许 candidate-prompt**。
+   * `agent-rules` 永不出现在这里（AGENTS.md 只由门控 verdict 写）。
    *
    * 旧版是单个 `needsDiskWrite: boolean`：它只能表达「有东西要写」，表达不了「写哪个」
    * ⇒ 多资源下这个 boolean 是**有损**的（回滚 candidate-prompt 时无从落盘）。
@@ -222,14 +250,18 @@ export interface CommitResult {
 /**
  * 提交（浮动版本成为锚点）或回滚（回到最近锚点，不产生新版本号）。
  *
- * 回滚**遍历落点表**——旧版硬编码 `agent-rules`：其余资源的浮动版本被删了却没人通知盘上
- * ⇒ 账本与盘上静默漂移（P1 修的正是这条）。
+ * 回滚**遍历全部资源回账本**，但只有 candidate-prompt 生成落盘 sink；
+ * `agent-rules` 只清账本 active，不产生 sink、绝不写 AGENTS.md（v0.12.0 旁路封堵）。
+ * 旧版给规则也返回 sink，导致 rollback 成为绕过 verdict 门的写盘旁路。
  */
 export function commitOrRollback(store: EvolveStore, env: SinkEnv, rollback: boolean, note: string): CommitResult {
   const l = store.ensureLedger()
   if (rollback) {
     const sinks: ResourceSink[] = []
-    let anchor = 'v0.0'
+    const changed: ResourceId[] = []
+    // 规则锚点取账本里的**真实当前值**（只回滚 candidate-prompt 时也如实报它，而不是误报初值 v0.0）。
+    // 若本次确实回滚了 agent-rules，下面会用 latestAnchor 覆写为被回滚的那条规则锚点。
+    let anchor = store.anchorOf(l, 'agent-rules')
     let rollbackFrom: string | undefined
     for (const id of SINK_RESOURCE_IDS) {
       const res = l.resources[id]
@@ -238,7 +270,10 @@ export function commitOrRollback(store: EvolveStore, env: SinkEnv, rollback: boo
       if (res === undefined || latestAnchor === undefined || active === undefined || active === latestAnchor) continue
       l.rollbacks.push({ at: new Date().toISOString(), fromVersion: active, toVersion: latestAnchor, note })
       delete l.active[id]
-      const sink = sinkOf(env, id, store.contentOf(l, id))
+      changed.push(id)
+      // **只有 candidate-prompt 有落盘资格**：agent-rules 的回滚只回账本，
+      // 不生成 sink、不调用 applySink、不写 AGENTS.md（唯一实际写端是门控 verdict）。
+      const sink = commitSinkOf(env, id, store.contentOf(l, id))
       if (sink !== null) sinks.push(sink)
       // `anchor` / `rollbackFrom` 报**规则资源**那一份（它是主锚点）；其余资源的版本由
       // 各自的 `sinks[].id` 指认——把两条资源的版本混成一个数就是口径失真。
@@ -248,8 +283,9 @@ export function commitOrRollback(store: EvolveStore, env: SinkEnv, rollback: boo
       }
     }
     store.writeLedger(l)
-    return { action: 'rollback', anchor, ...(rollbackFrom !== undefined ? { rollbackFrom } : {}), sinks }
+    return { action: 'rollback', anchor, ...(rollbackFrom !== undefined ? { rollbackFrom } : {}), changed, sinks }
   }
+  const changed: ResourceId[] = []
   for (const id of SINK_RESOURCE_IDS) {
     const res = l.resources[id]
     if (res === undefined) continue
@@ -257,10 +293,11 @@ export function commitOrRollback(store: EvolveStore, env: SinkEnv, rollback: boo
     if (active !== undefined && !res.anchors.includes(active)) {
       res.anchors.push(active)
       delete l.active[id]
+      changed.push(id)
     }
   }
   store.writeLedger(l)
-  return { action: 'commit', anchor: l.resources['agent-rules']?.anchors.at(-1) ?? 'v0.0', sinks: [] }
+  return { action: 'commit', anchor: l.resources['agent-rules']?.anchors.at(-1) ?? 'v0.0', changed, sinks: [] }
 }
 
 export interface RoundStartResult {

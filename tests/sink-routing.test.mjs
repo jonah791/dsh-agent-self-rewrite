@@ -10,7 +10,9 @@
  * ① 落点表给 `candidate-prompt` 一条 `file` 落点（无上限）；**尸体**：`composition` 没有落点
  * ② `editResource` 的落点带**本次编辑的文本**；**尸体**：旧版返回的是 `agent-rules` 的文本
  * ③ `applySink` **真的改了盘上文件**；**尸体**：超预算的 block 落点**一字不写**
- * ④ 回滚**遍历全部落点**；**尸体**：旧版的单个 boolean 表达不了「写哪个」
+ * ④ 回滚**遍历全部资源回账本**，但只有 candidate-prompt 生成落盘 sink；
+ *    agent-rules 永不落盘（v0.12.0 有意改变：AGENTS.md 只由门控 verdict 写）；
+ *    **尸体**：旧版把规则也当落点会留下旁路
  * ⑤ `artifactsOf` 遍历落点表产读数；**尸体**：旧版只报一条
  */
 
@@ -155,7 +157,7 @@ test('尸体：applySink(file) 对**不存在**的目标 ⇒ 新建（不是报�
 
 // ── ④ 回滚遍历全部落点 ──────────────────────────────────────────────────────
 
-test('回滚**遍历全部落点**：两条资源的浮动版本各自回锚点，各返回一个落点', () => {
+test('回滚遍历全部资源回账本，但 sinks 只允许 candidate-prompt（v0.12.0 语义有意改变，保留覆盖）', () => {
   const f = fixture()
   try {
     const e = env(f.rulesPath, f.modeltestDir)
@@ -171,9 +173,15 @@ test('回滚**遍历全部落点**：两条资源的浮动版本各自回锚点�
 
     const r = commitOrRollback(f.store, e, true, '回滚')
     assert.equal(r.action, 'rollback')
-    assert.equal(r.sinks.length, 2, '两条资源都要落盘——旧版只有一个 boolean，回滚 candidate-prompt 时无从落盘')
-    assert.deepEqual(r.sinks.map((s) => s.id).sort(), ['agent-rules', 'candidate-prompt'])
+    assert.deepEqual([...r.changed].sort(), ['agent-rules', 'candidate-prompt'],
+      '两条浮动资源的账本 active 都要被回滚')
+    assert.deepEqual(r.sinks.map((s) => s.id), ['candidate-prompt'],
+      '只有 candidate-prompt 生成落盘 sink；agent-rules 的规则载体绝不由此路径写盘')
     assert.equal(r.anchor, 'v0.0')
+    const after = f.store.readLedger()
+    assert.equal(after.active['agent-rules'], undefined, 'agent-rules 账本 active 应被清掉')
+    assert.equal(after.active['candidate-prompt'], undefined, 'candidate-prompt 账本 active 应被清掉')
+    assert.equal(after.rollbacks.length, 2, '两条资源都应留下 rollback 账本记录')
   } finally {
     f.cleanup()
   }

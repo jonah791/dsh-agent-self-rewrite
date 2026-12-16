@@ -6,11 +6,11 @@
 |---|---|
 | 能力名 | 自改写引擎（`AGENTS.md` 标记段的**唯一写者**） |
 | 插件 | `self-plugins/dsh-agent-self-rewrite` |
-| 状态 | implemented（工具面 6 个已落地并离线验收；退役与线上取证待做） |
+| 状态 | implemented（v0.12.0：工具面 6 个已落地并离线验收；退役与线上取证待做） |
 | 替换 | `dsh-agent-self-test` + `dsh-agent-evolve`（14 工具 → 6） |
 | 设计依据 | `docs/plans/插件融合设计_自改写与蒸馏_2026-09-23.md` |
 | 事故背景 | `t-d7b9739f`（AGENTS.md 规则段被整块替换抹掉，两次） |
-| 最近复核 | 2026-09-23 |
+| 最近复核 | 2026-12-16（写盘边界与 spawn 契约；源码/测试离线复核，未重启 web） |
 
 ## 2 · 定位与反定位
 
@@ -30,7 +30,7 @@
 | finding | 证据达阈值的假设 + **方向**（支持 / 反对 / 混杂 + 倾向度分档） |
 | 裁决 | 对 finding 的动作：`confirm`（布线）/ `refute`（**被证伪**——要求反对证据 ≥1 条）/ `refine`（改判据重采）。**淘汰**（重复项 / 探针不可证伪 / 无独立价值）不走 `refute`，走 `archived`（`rewrite_hypothesis action=archive`）——两者同貌会让信号面说谎 |
 | 标记段（Block） | `AGENTS.md` 里由起止 marker 围出的受管区段；本件按 id 登记并**独占**写入 |
-| 资源（Resource） | 版本化本体资源：`agent-rules`（= `evolve` 标记段）/ `candidate-prompt` |
+| 资源（Resource） | 版本化本体资源：`agent-rules`（账本规则资源；v0.12.0 起不再等同 `evolve` 写盘段——verdict 实际写 `config.rulesBlockId`（当前 `self-test`），`evolve` 仅保留为 init 账本基线/历史段）/ `candidate-prompt` |
 | 锚点（Anchor） | 已验证并冻结的版本；锚点链单调，回滚只回既有锚点 |
 | 轮（Round） | 一次「起一代 → 派发白纸子智能体 → 评测 → 入账」 |
 | 拒写（Reject） | 写原语的响亮失败：调用方**不得写盘** |
@@ -46,7 +46,7 @@
 - **I3 · 两条写路径，同一套守卫**——累积（`applyRuleUpsert`）与版本化替换（`applyBlockSet`）**共用**标记完整性守卫与字节预算裁决；超限一律拒写，绝不截断。
 - **I4 · 只增不减（累积路径）**——新规则追加在块尾，既有条目顺序与内容原样保留；块外内容一律不动。
 - **I5 · 标记损坏响亮失败**——起止标记只出现一个、或顺序颠倒 ⇒ 拒写（绝不产出读不回来的块）。
-- **I6 · 锚点链单调、回滚可逆**——`commit` 只追加锚点，`rollback` 只回到既有锚点，不产生新版本号。
+- **I6 · 锚点链单调、回滚可逆**——`commit` 只追加锚点（只改账本，不写盘），`rollback` 只回到既有锚点，不产生新版本号；磁盘恢复仅 `candidate-prompt` 可发生，`agent-rules` 的回滚只回账本，**绝不写 `AGENTS.md`**。
 - **I7 · 观测不反噬**——采证回调整体包 `try/catch`，失败只留痕；与宿主同进程，逃逸异常会直接杀死 web（§5.24）。
 - **I8 · 读不到 ≠ 为空**——假设库损坏 ⇒ 抛错（旧实现把它吞成空库，随后会把空库写回盘 = 静默清空）；账本不可读时锚点报「未知」而非 0。
 - **I9 · 回收不丢信息**——累积段撞预算时，最旧条目迁往**归档层**（文件追加），段内留**一行指针**指向它；迁走的条目必须可从归档层逐字读回。
@@ -55,7 +55,7 @@
 - **I12 · 使能型声明不占采证槽位**——它停在 `pending`（既不进 `active`，也不计入「最后 confirm」）；`deps` 必填且非空（空 deps = 永真声明 ⇒ 拒登记）。违反会让「采证链停」被掩盖成「有活跃假设」，或让承诺面成为恒亮的装饰。
 - **I13 · `refuted` 要求反对证据**——`refuted` 的语义是「**被证伪**」，零证据时不得用它；**淘汰**（重复项 / 探针不可证伪 / 无独立价值）用 `archived`。护栏在 `applyVerdict`：零证据 `refute` 时返回 `emptyRefuteWarning` 并写进 `resolution`（**只提示不阻断**——判断不可代填）。违反会让「未被检验」与「被证伪」同貌。判据来源（2026-10-15 · t-29233235）：全库核对 6 条存量「零证据 + refuted」，`resolution` **逐条都是淘汰语义**，没有一条是「被证伪」。
 
-- **I14 · 布线前过外生接受位**（2026-10-17）——`confirm` 写盘**之前**必须先过闸：冻结账（写规则**之前**落盘且只读）+ 注入器（对注入样本红）+ 良性对照（同位置同表面角色，必须绿）。缺账 / 哈希不符 / 注入器跑不起来 ⇒ **一律拒**（fail-closed）；**拒绝的是布线，不是裁决**（假设状态已更新）。依据：写判据的是我、被审的也是我 ⇒ arXiv:2607.24300 的信息论下界 **α+β ≥ 1−TV(P₊,P₋)** 直接适用——**这是结构问题不是纪律问题**。行为倾向类（无自动 oracle）走 `no-oracle` 路径并**留痕**，**不许伪造注入器**（伪造正是 phantom 的生成机制，arXiv:2607.13083）。`config.acceptanceGate` 可关，但只在闸门本身出问题时且须写明理由。判据见 `docs/design/exogenous-acceptance-gate.md`。
+- **I14 · 布线前过外生接受位**（2026-10-17）——`confirm` 写盘**之前**必须先过闸：冻结账（写规则**之前**落盘且只读）+ 注入器（对注入样本红）+ 良性对照（同位置同表面角色，必须绿）。缺账 / 哈希不符 / 注入器跑不起来 ⇒ **一律拒**（fail-closed）。实际顺序（v0.12.0 对齐实现与测试）：**缺 `regression`（`ruleDraft` 非空时）或外生门拒都在 `applyVerdict` 之前返回 ⇒ 假设状态未改、规则未写**（旧表述“拒绝的是布线，不是裁决（假设状态已更新）”已过时）。闸门通过后才 `applyVerdict` + `saveHypotheses`，之后才写累积段；若后续预算 / 标记 / IO 失败，仍可能留下“假设已 `confirmed`、规则未落盘”的半状态，回执必须如实区分。依据：写判据的是我、被审的也是我 ⇒ arXiv:2607.24300 的信息论下界 **α+β ≥ 1−TV(P₊,P₋)** 直接适用——**这是结构问题不是纪律问题**。行为倾向类（无自动 oracle）走 `no-oracle` 路径并**留痕**，**不许伪造注入器**（伪造正是 phantom 的生成机制，arXiv:2607.13083）。`config.acceptanceGate` 可关，但只在闸门本身出问题时且须写明理由。判据见 `docs/design/exogenous-acceptance-gate.md`。
 
 ## 5 · 契约
 
@@ -67,7 +67,7 @@
 | `rewrite_hypothesis` | `add` 登记（普通假设 / **使能型声明**：给 `deps`）/ `fulfill` 兑现使能型声明 / `refine` 细化 / `archive` 淘汰（**保留条目**，只改状态）/ `purge` **永久删除**（默认干跑 + 留痕；用于清理**验收探针**）/ `list` 列出 | `selftest_add`（+ refine / archive / purge 分支） |
 | `rewrite_verdict` | 裁决并**当场布线**——**唯一写 `AGENTS.md` 的入口** | `selftest_review` + `evolve_edit` 的 agent-rules 分支 |
 | `rewrite_evaluate` | `init` / `start` / `spawn` / `submit` / `reap` / `orphans` | `evolve_init` + `evolve_round_start` + `evolve_spawn` + `evolve_submit` + `evolve_reap` |
-| `rewrite_commit` | `edit` 写新版本 / `commit` 锚定 / `rollback` 回滚 / `branch`·`branches`·`merge`·`abandon` 分支（Tree topology · P2）/ `borrow` 登记**跨线索借鉴边** · `lineage` 双向查谱系（Graph topology · P6） | `evolve_edit` + `evolve_commit` |
+| `rewrite_commit` | 账本资源/锚点/分支：`edit` 写新版本（**仅 `candidate-prompt` 落盘**；`edit agent-rules` 在 `editResource` 之前整次拒绝）/ `commit` 锚定（不写盘）/ `rollback` 回滚账本（sinks 仅允许 `candidate-prompt`；`agent-rules` 永不由该路径写 `AGENTS.md`）/ `branch`·`branches`·`merge`·`abandon`（只改账本，不落盘）/ `borrow`·`lineage` | `evolve_edit`（仅候选说明书/账本侧）+ `evolve_commit` |
 | `rewrite_history` | 履历：代 / 版本 / 分数 / 锚点链 / 撤回记录 / **借鉴谱系**（P6） | `evolve_ledger` 的读侧 |
 
 `evolve_orphans` 不再作为独立工具——孤儿清单并入 `rewrite_status`，收尸是 `rewrite_evaluate` 的一个分支（不该由人手工触发两次）。
@@ -114,7 +114,7 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 | `evolve` | `<!-- dsh-agent-evolve:start -->` … `<!-- dsh-agent-evolve:end -->` |
 | `self-test` | `<!-- dsh-agent-self-test:start -->` … `<!-- dsh-agent-self-test:end -->` |
 
-两个 id 都是**历史遗留段**：迁移期必须能按原 id 继续读写，否则新件上线当天就会与旧段脱钩（旧段留在文件里、新件往别处写 ⇒ 双份规则）。`rewrite_verdict` 的累积写入落 `self-test` 段（延续 `selftest_review` 的位置），`rewrite_commit` 的版本化替换落 `evolve` 段（延续 `evolve_edit` 的位置）——两处均可配。
+两个 id 都是**历史遗留段**：迁移期必须能按原 id 继续读写，否则新件上线当天就会与旧段脱钩（旧段留在文件里、新件往别处写 ⇒ 双份规则）。`rewrite_verdict` 的累积写入落 `config.rulesBlockId`（当前配置 `self-test`，延续 `selftest_review` 的位置）——这是 `AGENTS.md` 的**唯一合法实际写端**。v0.12.0 起 `rewrite_commit` 不再写任何 `AGENTS.md` 标记段：`edit(agent-rules)` 整次拒绝，`evolve` 段只作为 `rewrite_evaluate init` 的账本基线与历史段保留；版本化原语 `applyBlockSet` 仍作为低层离线原语单测，但无工具级规则写盘入口。
 
 ### 5.3 状态落点契约（迁移期不得搬迁）
 
@@ -134,8 +134,8 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 | cordis 宿主 | `src/index.ts:name / inject / Config / apply` | 插件激活 |
 | 宿主 agent | `rewrite_status` → `src/status.ts:buildStatus` | 只读一屏 |
 | 宿主 agent | `rewrite_hypothesis` → `src/hypotheses.ts:{addHypothesis,applyVerdict}` | 假设 CRUD |
-| 宿主 agent | **`rewrite_verdict` → `src/wiring.ts:applyRuleUpsert`** | **唯一写 `AGENTS.md` 累积段的入口** |
-| 宿主 agent | `rewrite_commit(edit/rollback)` → `src/wiring.ts:applyBlockSet` | 唯一写 `AGENTS.md` 版本段的入口 |
+| 宿主 agent | **`rewrite_verdict` → `src/wiring.ts:applyRuleUpsertWithRecycle`** | **唯一合法实际写 `AGENTS.md` 的入口（finding → regression → acceptanceGate）** |
+| 宿主 agent | `rewrite_commit(edit/rollback, candidate-prompt)` → `applySink(file)` | 仅候选说明书整文件落盘；`edit(agent-rules)` 拒绝，`rollback` 永不为规则生成 sink；`commit/branch/merge/abandon` 只改账本，不写盘 |
 | 宿主 agent | `rewrite_evaluate` → `src/rounds.ts:{startRound,submitRun,reapRuns}` | 评测轮 |
 | 宿主 agent | `rewrite_history` → `src/rounds.ts:ledgerView` | 读履历 |
 | 宿主事件 | `tools/result` → `src/probes.ts:createProbeEngine.handle` | **每次工具调用**（被动采证） |
@@ -171,7 +171,7 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 ## 6 · 边界与信任
 
 - **信任源**：只有 `run_full_eval` 的 `summary.json` 是评分权威；本件不自行打分。
-- **危险面**：`rewrite_verdict` / `rewrite_commit(edit|rollback)` 直接改我的规则 ⇒ 影响我自己的行为。兜底 = 锚点链 + `rollback` + **字节预算守卫（超限拒写）** + 写前备份。
+- **危险面**：v0.12.0 起只有过门控的 `rewrite_verdict` 写 `AGENTS.md`；`rewrite_commit` 只对 `candidate-prompt` 落盘，`rollback` 对规则只回账本。兜底 = finding/regression/外生门 + 标记完整性 + **字节预算守卫（超限拒写、不截断）** + 写前备份（当前 best-effort；备份失败不回滚裁决状态，仍是残余风险）。⚠ 该边界只约束本插件工具面，不封堵通用文件工具、导出低层函数或同用户进程。
 - **预算口径**：UTF-8 字节数。`AGENTS.md` 在 2026-09-23 实测 64,434 字节，注入截断点约 65,242 ⇒ 余量仅约 808 字节，`maxBytes` 缺省取 64,800。
 - **失败语义（不静默）**：四类拒写 · 假设库损坏 · 评测无 summary · 工作区缺失 · 未收尾轮——都抛带诊断的错误。
 - **runs 读数的口径（2026-10-03 修正）**：`listRuns` 返回**记录对象**（含 `status`）；`rewrite_status` 报「runs 记录 N（分布）· 未收尾 M」。⚠ **`runs` 目录条目数 ≠ 未收尾数**——此前把前者标成「未收尾评测轮」曾误导一整圈排查（实测 20 条为 done 11 / failed 9 / 未收尾 **0**）。未收尾判据是**白名单**：`status ∉ {done, failed}`，**未知状态一律计入未收尾**（宁可多报不可漏报）。坏 JSON 与形状不符的条目**逐条跳过**，不让整批失败。
@@ -225,9 +225,9 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 | **假活防护**：兑现后的 `confirmed` 不计入「最后 confirm」 | 同上「假活防护」 | 已实测 |
 | **判据有区分力**（尸体对照）：禁用 deps 护栏 ⇒ **恰好红 1 条**（`pass 225 / fail 1`）；还原 ⇒ `226/226` | 2026-10-15 实跑三次（绿 → 红 1 → 绿），零误伤 | 已实测 |
 | **线上生效**：重启后 `rewrite_status` 出现承诺面行 | 2026-10-15 16:31:52 web 重启后实调：先报「承诺面：无待兑现的使能型声明」；登记一条真实使能型声明（`h-mv9a7l3s-1`）后报「待兑现 1 条（最老 0 天）」＋依赖路径，且**推进面仍报「采证链停」**（未被新档位掩盖）、信号面仍为 6 条（未被污染） | 已实测（线上） |
-| **落点表是单一真源**：`agent-rules` → `block`（标记段 + 预算）；`candidate-prompt` → `file`（无上限）；`composition` **无落点** | `node --test tests/sink-routing.test.mjs`「落点表」＋「尸体：composition 没有落点」 | 已实测 |
+| **落点描述表 `SINK_RESOURCE_IDS`**：`agent-rules` → `block`（标记段 + 预算描述）；`candidate-prompt` → `file`（无上限）；`composition` **无落点**。**写盘资格是另一面**：`commitSinkOf` 只允许 `candidate-prompt` 在 commit 路径落盘；`agent-rules` 的唯一合法实际写端是门控 verdict | `node --test tests/sink-routing.test.mjs`「落点表」＋「尸体：composition 没有落点」＋ `tests/rewrite-commit-contract.test.mjs` | 已实测 |
 | **第二个 artifact 真接了布线环**：编辑 `candidate-prompt` 后**盘上文件真的变了**（不是只多一行读数） | 同上「尸体：编辑 candidate-prompt 后，盘上文件真的变了」（端到端，对真实文件系统断言） | 已实测 |
-| **回滚遍历全部落点**：两条资源的浮动版本各回锚点、各返回一个落点 | 同上「回滚遍历全部落点」＋「尸体：无浮动版本 ⇒ 零个落点」 | 已实测 |
+| **回滚两资源都回账本，但 sinks 只允许 candidate-prompt**：`changed` 两条、sinks 仅 candidate；`agent-rules` 只清账本 active，绝不写 `AGENTS.md`（v0.12.0 有意改变；旧“各返回一个落点”是旁路） | 同上「回滚遍历全部资源回账本，但 sinks 只允许 candidate-prompt」＋「尸体：无浮动版本 ⇒ 零个落点」＋ `tests/rewrite-commit-contract.test.mjs` | 已实测 |
 | **状态读数报每条落点**（旧版只报一条，其余静默不可见） | `tests/status.test.mjs`「多产物：每条落点各一行」＋「无上限的产物报无上限，不报上限 0」＋「尸体：旧字段 `rules` 已退役」 | 已实测 |
 | **判据有区分力**（尸体对照）：反向注入（`sinkOf` 摘掉 candidate-prompt + `artifactsOf` 只报一条）⇒ **恰好红 5 条**；撤销 ⇒ `245/245` | 2026-10-15 实跑（绿 → 红 5 → 绿），零误伤 | 已实测 |
 | **Tree：两条竞争性改动同时在账本里**（主干 `active` 与分支 `head` 是两个不同版本、都在版本链里） | `tests/branch.test.mjs`「并存」用例 | 已实测 |
@@ -270,6 +270,8 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 
 | 日期 | 修订 |
 |---|---|
+| 2026-12-16 | **v0.12.0：收回 `rewrite_commit` 的规则写盘权限**。`rewrite_commit(edit, agent-rules)` 在 `editResource` 之前整次拒绝（不产生账本版本 / 不写 AGENTS / 无备份、tmp、trace）；`rollback` 仍回滚账本，但 `CommitResult.sinks` 只允许 `candidate-prompt`，`agent-rules` 永不生成规则 sink；`commit/branch/merge/abandon` 维持只改账本并修正“merge/commit 会落盘”的虚假文案；新增 `commitSinkOf` 与状态描述表 `SINK_RESOURCE_IDS` 分离。同步修正相邻既有构建问题：`rewrite_evaluate(spawn)` 按宿主真实 `SubagentActivationSpec` 把 `prompt`/`parent` 放在顶层（不再用旧 `request` 包装）。工具级红测见 `tests/rewrite-commit-contract.test.mjs`。残余边界：通用文件工具、导出低层函数、同用户进程、`acceptanceGate=false` 与 best-effort 备份不在本次封堵范围。 |
+| 2026-12-16 | **v0.12.0 收尾（复审修正）**：`rollback` 落盘失败时先快照并在失败后恢复原 `ledger.json` 字节，返回分类失败回执（账本未回滚、文件未恢复、原因）；`commitFileWrite` 在写 tmp/rename 失败时清理 `.tmp`；只回滚 candidate 时规则锚点报真实当前锚点；I14、资源/落点表、回滚验收与 README 旧测试数同步对齐。 |
 | 2026-09-23 | 首版：从设计稿迁入语义文档形状；落地唯一写原语（累积路径）与 14 个用例。 |
 | 2026-09-23 | **尸体测试逼出一条真缺陷**：守卫原本只查「起止标记只出现一个」，两标记齐全但**顺序颠倒**时放行 ⇒ 追加出读不回来的块（写成功但读不回 = 静默损坏）。修复 + 把反证写进测试。 |
 | 2026-09-23 | 移植 15 个模块 + 8 个测试文件，**零改动即编译通过、零漂移全绿**——说明旧两件的模块层本就自包含，融合的真实成本在工具层而非模块层。 |
@@ -282,9 +284,9 @@ recycleOldest(inner, fits, keep = 1)   // 从最旧端逐条移出，直到 fits
 | 2026-10-15 | **第五版能力：停滞可见 + 归一化推进队列**（论文 SpecForge `arXiv:2610.15708v1` 迁移）。触发是实测缺口：假设库 `active 0 / finding 0`、最新 confirmed 停在 **24 天前**，而**没有任何面报出这件事**——`rewrite_status` 只报静态计数，不报「多久没动」。论文的教训是「改进必须**累积**而非震荡」（其 §4.3 实测：单体式优化器反复回退、迭代式基线在 45–54% 震荡），而本引擎当时的病**不是震荡是停滞**：五环的**采证环整条停了**。⇒ 加 `stalenessOf`（最后布线/采证天数 + 在采证数）+ `advanceQueue`（**归一化剩余缺口**升序，取论文 §3.2 `r̂ = Δφ/(1−φ)` 的排序含义：奖励**接近完成**的，而非绝对进展大的）+ 推进面渲染（三态不许同貌：库空 / 有布线 / **采证链停**）。**刻意不做**：① 不设「停滞阈值」告警（判断不可代填，只报天数与条数）；② 不用正则筛「坐标依赖」条目——**标定证伪**：4 个候选判据命中 18%–27%（`winpath` 356/1975 · `version` 530/1975），接近恒为满 ⇒ 区分力不足，**先标定再动手省下了一次假清单**；③ 不照抄记忆插件的 `reviewAfter`（写入时登记时效）——**实测证伪**：该字段上线 13 小时后新建的 20 条记忆**零条填写**（全库 0/1975），说明「把判断放在写入那一刻」的形态在本体上不成立。**方法论**：两次候选设计都被**标定**拦下，第三次才找到「事后可算」的形态——**判据的形态比判据的内容更容易错**。 |
 | 2026-10-15 | **第六版能力：使能型声明**（论文 `arXiv:2610.14625v1`《RSI 两视角综述》§3.6 迁移）。触发是主人指令「根据论文补全自进化域」——先用该论文的**九维设计空间**给自进化能力做覆盖审计（落 `docs/design/self-evolution-domain.md`），查出 `RSI artifact` 五类里只有 `agent-rules` 一类走完整闭环。§3.6 点名的那处**维度失配**最刺眼：改日志、修判据一类改动**不改变即时读数**，用即时分数验收会在「它能支持后续修复之前」把它拒掉。⇒ 本引擎加**使能型声明**：`pending` 态（不进 active ⇒ 探针天然不采、不污染采证链与信号面三处读数）+ `fulfill` 兑现 + 承诺面渲染。**三处刻意的设计**：① **不靠证据阈值**（它没有可观测预测），靠 `deps` 指认的**依赖路径兑现**，`deps` 必填非空（空 deps = 永真声明 ⇒ 拒登记）；② **未兑现只浮出、不自动判 refuted**（自动判是判断代填，§2.4）；③ **兑现后的 confirmed 不计入「最后布线」**（它是承诺不是布线，计入会造假活读数——而推进面存在的理由正是抓假活）。**避开的已知坑**：不采用「登记时填到期日」的形态（该形态已被 `reviewAfter` 的零填写实测证伪）⇒ 未兑现**事后可算**，与 `stalenessOf` 同形。**验收**：11 条新判据（含 4 条尸体）；**尸体对照**实测——禁用 deps 护栏 ⇒ 恰好红 1 条（`225 pass / 1 fail`），还原 ⇒ `226/226`，零误伤。 |
 | 2026-10-15 | **第七版能力：状态语义归位（`archived` 独立成档 + 零证据 refute 护栏）**。触发是信号面自己报出的矛盾：6 条「零证据 + refuted」——「未被检验」被记成「被证伪」（0.4.0 只在**显示**上标注，数据本身没改）。**先取证再裁决**（§5.9 规则 4）：全库核对这 6 条的 `resolution`，**逐条都是淘汰语义**（重复项 / 探针不可证伪 / 无独立价值），没有一条是「被证伪」⇒ 不是「合法组合」，是历史遗留的错标。⇒ ① `StatusCounts` 加 `archived` 档、`other` 口径收窄为「`HypothesisStatus` 六态之外的取值」（并**删掉死常量 `KNOWN`**——那种「集合 + else 兜底」写法让新状态默认归入未知、漏改一处即静默生效，正是本次事故的形状）；② `applyVerdict` 加零证据 refute 护栏（`emptyRefuteWarning`，**只提示不阻断**，写进 `resolution` 留痕）；③ 立 I13。**判据形态的一处自纠**：首版断言写成 `assert.ok(out.emptyRefuteWarning !== null)`——字段**缺失**时是 `undefined`，`undefined !== null` 为真 ⇒ **假绿**；改成 `assert.equal(typeof …, 'string')` 后尸体对照才有效（禁用护栏 ⇒ 恰好红 1 条、16 条零误伤）。**顺带实测**：工具面**并发 2–3 条 `archive` 安全**（读回核对：`refuted 19→16`、`archived 1→4`，总数 34 不变、无丢更新）。 |
-| 2026-10-17 | **第八版能力：外生接受位**（4 篇论文迁移 · 设计 `docs/design/exogenous-acceptance-gate.md`）。触发是论文给出的**结构性诊断**：我的「裁决 → 布线」环**纯内生**（写判据的是我、被审的也是我），而 arXiv:2607.24300 给出信息论下界 **α+β ≥ 1−TV(P₊,P₋)**——当两个世界难以从可见证据区分时，**没有任何纯内生门能把两个错误都做小**。这不是纪律问题（再写规则也绕不过），是**下界**。⇒ 加外生接受位：`confirm` 写盘**之前**过闸（冻结账 + 注入器 + 良性对照），拒绝时**只拒布线不拒裁决**（假设状态已更新，符合保守更新）。**四处刻意设计**：① **冻结账必须在写规则之前落盘且只读**（外生性来自**时序 + 不可改**，不是「不是我写的」——论文的审计器也是人写的，关键是 agent **不能为这次改动定制它**）；② **单比特 + 拒因**（依据 leaky-anchor 实测：公开审计分六行里五行严格更差 ⇒ 分数会变成新目标；轨迹键集被测试钉死为五个字段）；③ **不伪造 oracle**（行为倾向类走 `no-oracle` 路径并留痕——**伪造正是 phantom 的生成机制**，arXiv:2607.13083）；④ **落账前先标定**（注入器必须真能构造出该失败，否则拒落账——这条直接拦 phantom）。**验收**：纯层 10 用例（含 3 具尸体：无账 / 哈希不符 / 注入器跑不起来）+ IO 层 10 用例（含 2 具路径逃逸尸体）+ 落账脚本 e2e 三路径（正常 / **尸体：构造不出失败 ⇒ 拒落账** / no-oracle）。**未验证（诚实标注）**：接线未线上验证——`rewrite_status` 显示待裁决 finding 0，**不造数据**（接线已 fail-safe：`runGate` 全包 try/catch ⇒ 最坏是拒布线，不会崩）。 |
+| 2026-10-17 | **第八版能力：外生接受位**（4 篇论文迁移 · 设计 `docs/design/exogenous-acceptance-gate.md`）。触发是论文给出的**结构性诊断**：我的「裁决 → 布线」环**纯内生**（写判据的是我、被审的也是我），而 arXiv:2607.24300 给出信息论下界 **α+β ≥ 1−TV(P₊,P₋)**——当两个世界难以从可见证据区分时，**没有任何纯内生门能把两个错误都做小**。这不是纪律问题（再写规则也绕不过），是**下界**。⇒ 加外生接受位：`confirm` 写盘**之前**过闸（冻结账 + 注入器 + 良性对照），拒绝时**只拒布线不拒裁决**（假设状态已更新，符合保守更新）。**四处刻意设计**：① **冻结账必须在写规则之前落盘且只读**（外生性来自**时序 + 不可改**，不是「不是我写的」——论文的审计器也是人写的，关键是 agent **不能为这次改动定制它**）；② **单比特 + 拒因**（依据 leaky-anchor 实测：公开审计分六行里五行严格更差 ⇒ 分数会变成新目标；轨迹键集被测试钉死为五个字段）；③ **不伪造 oracle**（行为倾向类走 `no-oracle` 路径并留痕——**伪造正是 phantom 的生成机制**，arXiv:2607.13083）；④ **落账前先标定**（注入器必须真能构造出该失败，否则拒落账——这条直接拦 phantom）。**验收**：纯层 10 用例（含 3 具尸体：无账 / 哈希不符 / 注入器跑不起来）+ IO 层 10 用例（含 2 具路径逃逸尸体）+ 落账脚本 e2e 三路径（正常 / **尸体：构造不出失败 ⇒ 拒落账** / no-oracle）。**未验证（诚实标注）**：接线未线上验证——`rewrite_status` 显示待裁决 finding 0，**不造数据**（接线已 fail-safe：`runGate` 全包 try/catch ⇒ 最坏是拒布线，不会崩）。⚠ 本条“拒绝时只拒布线不拒裁决（假设状态已更新）”是当时旧实现/旧口径；现行见 I14 与 2026-12-16 修订：缺 regression 或闸门拒均在 `applyVerdict` 之前返回，假设状态未改。 |
 | 2026-10-15 | **第八版：`purge` 动作（删数据的安全形态）**。触发是第七版验收的**副作用**：为验收造的探针假设被采到 1 条证据 ⇒ `stalenessOf` 的「最后采证」从 24 天前被刷成「今天」，且**不可回退**（取最大值）——而那个读数存在的理由正是抓「采证链停」⇒ 造一次验收数据 = 永久牺牲一个诊断读数，且当时**没有清理手段**（`archive` 只改状态、不删证据）。⇒ 加 `purgeHypothesis`（纯函数，就地移除条目）+ 工具面 `purge` 动作。**三处刻意的设计**：① **默认干跑**（删数据不可逆，先报「将删什么 + 证据几条 + statement 摘要」，`apply=true` 才执行）；② **必留痕**（append-only `purge-trace.jsonl`，一行含 id/status/evidence/statement；留痕失败**不阻断**删除但必须在返回值里说——观测不反噬 §5.22）；③ **与 archive 的分工写进 JSDoc**：archive 保留条目，purge 真删 ⇒ purge 只该用于**从未参与真实采证**的条目（验收探针 / 误登记），真实假设的证据是历史不该删。**验收**：单测 19/19 + 全量 232/232；尸体对照——禁用实现 ⇒ 恰好红 2 条、17 条零误伤；线上端到端——干跑报出将删内容（未改动）→ `apply=true` 删除 → 「最后采证」**回到 24 天前**、假设 34→33、留痕一行落盘。 |
-| 2026-10-15 | **第九版：落点表（第二个 artifact 接上布线环）**（论文 `arXiv:2610.14625v1` 迁移 · 域图 P1）。触发是域图 §4 的 P1（G5「闭环覆盖率 1/5」：`RSI artifact` 五类里只有 Context 类走完整四环，且**该类内只有一个 artifact**）。**侦察改变了两件事**：① 第二类 artifact 选了 `candidate-prompt`（不是未决问题 2 初列的「技能 vs 装配」）——它**已有三环**（edit 产版本 / 评测轮采证 / commit·rollback 裁决），**只缺布线环**，比另两者都便宜；② 查出两处**比「缺一环」更坏**的东西：`candidate-prompt` 的 `needsDiskWrite: false` 让编辑**只在账本里产生版本**（账本说 v0.1、盘上还是 v0.0 ⇒ **账本与盘上静默漂移**，这是正确性缺陷不是功能缺失）；`composition` 虽是 `ResourceId` 却**不在 `resources` 里**（渲染真源是 `ledger.compositionSource` 另一个字段）⇒ 编辑它对渲染零影响——那是**双源不一致**。⇒ 加**落点表**（单一真源：`block`+预算 / `file`+无上限 / 不注册）＋ `editResource` 返回 `sink`（含**本次编辑的文本**——旧 `rulesContent` 对 candidate-prompt 恒返回 `agent-rules` 的文本，即使照着写也会写错内容）＋ 回滚**遍历全部落点**（旧的单个 boolean 表达不了「写哪个」）＋ `StatusInput.rules` → `artifacts[]`。**三处刻意的设计**：① `composition` **不注册落点**（给它落点等于造出第二写者，§5.19）——`null` 的语义是「**无落点**」，工具面必须**如实报「未写盘」**，静默通过才是缺陷；② 「无上限」用 `null` 而不是 `0`（`0` 是「上限为零字节」，两个意思）；③ 顺手改掉两个误导名（`readRulesBytes` → `readBytes`、`commitRulesWrite` → `commitFileWrite`——它们本就是通用原语，名字带 Rules 会让人以为只服务 `AGENTS.md`）。**验收**：13 条新判据（含 5 条尸体）+ **反向注入**尸体对照（把新行为改回旧行为 ⇒ **恰好红 5 条**、另 5 条不受影响、撤销 ⇒ `245/245`）——**红的条数与注入点一一对应**是这次的重点。**口径纪律（当场纠）**：「第二类 artifact」不等于「第二类」——两个 artifact **同属 Context 类** ⇒ 覆盖率是 **artifact 级 1→2、类别级仍 1/5**，域图里写死这个区分，避免把 1/5 读成 2/5。 |
+| 2026-10-15 | **第九版：落点表（第二个 artifact 接上布线环）**（论文 `arXiv:2610.14625v1` 迁移 · 域图 P1）。触发是域图 §4 的 P1（G5「闭环覆盖率 1/5」：`RSI artifact` 五类里只有 Context 类走完整四环，且**该类内只有一个 artifact**）。**侦察改变了两件事**：① 第二类 artifact 选了 `candidate-prompt`（不是未决问题 2 初列的「技能 vs 装配」）——它**已有三环**（edit 产版本 / 评测轮采证 / commit·rollback 裁决），**只缺布线环**，比另两者都便宜；② 查出两处**比「缺一环」更坏**的东西：`candidate-prompt` 的 `needsDiskWrite: false` 让编辑**只在账本里产生版本**（账本说 v0.1、盘上还是 v0.0 ⇒ **账本与盘上静默漂移**，这是正确性缺陷不是功能缺失）；`composition` 虽是 `ResourceId` 却**不在 `resources` 里**（渲染真源是 `ledger.compositionSource` 另一个字段）⇒ 编辑它对渲染零影响——那是**双源不一致**。⇒ 加**落点表**（单一真源：`block`+预算 / `file`+无上限 / 不注册）＋ `editResource` 返回 `sink`（含**本次编辑的文本**——旧 `rulesContent` 对 candidate-prompt 恒返回 `agent-rules` 的文本，即使照着写也会写错内容）＋ 回滚**遍历全部落点**（旧的单个 boolean 表达不了「写哪个」）＋ `StatusInput.rules` → `artifacts[]`。**三处刻意的设计**：① `composition` **不注册落点**（给它落点等于造出第二写者，§5.19）——`null` 的语义是「**无落点**」，工具面必须**如实报「未写盘」**，静默通过才是缺陷；② 「无上限」用 `null` 而不是 `0`（`0` 是「上限为零字节」，两个意思）；③ 顺手改掉两个误导名（`readRulesBytes` → `readBytes`、`commitRulesWrite` → `commitFileWrite`——它们本就是通用原语，名字带 Rules 会让人以为只服务 `AGENTS.md`）。**验收**：13 条新判据（含 5 条尸体）+ **反向注入**尸体对照（把新行为改回旧行为 ⇒ **恰好红 5 条**、另 5 条不受影响、撤销 ⇒ `245/245`）——**红的条数与注入点一一对应**是这次的重点。**口径纪律（当场纠）**：「第二类 artifact」不等于「第二类」——两个 artifact **同属 Context 类** ⇒ 覆盖率是 **artifact 级 1→2、类别级仍 1/5**，域图里写死这个区分，避免把 1/5 读成 2/5。⚠ 本条“回滚遍历全部落点”是 v0.12.0 前旧口径；现行见 I6、I14 与 2026-12-16 修订：两资源都回滚账本，但 sinks 只允许 candidate-prompt。 |
 | 2026-10-15 | **第十版：分支（RSI topology = Tree）**（域图 P2）。触发是域图 §2.2 的 Tree ❌ 与 §4 的 P2：旧形态只有一条链——`anchors` 是**线性数组**、`active` 是**单值**，于是「两条竞争性改动」在账本里**结构上装不下**（只能串行，或整体回滚）。**三处刻意的设计**：① **刻意不做合并语义**——判据（域图 §4 P2 原文）只要求「并存」（把两条改动都留在账本里供比较与择一），自动合成第三份内容是判断代填、且内容冲突无法机械裁决 ⇒ `merge` 的语义是「**把分支 head 认作主干浮动版本**」（择一），`abandon` 保留记录不删版本；② **向后兼容靠可选字段**（`Ledger.branches?`）：无分支时与旧版逐字节一致，零迁移成本（旧账本读出来是空数组而不是 `undefined`——「没有分支」与「读不到」必须长得不一样）；③ **三处守卫 fail-loud**（`from` 必须是已有版本 / 资源必须有版本链 / 重复收口抛错）——凭空造祖先会让谱系断掉，而那正是 Tree 存在的理由。**验收**：11 条新判据（含 5 条尸体）+ 尸体对照（三处守卫各摘一个 ⇒ **恰好红 4 条**、另 7 条不受影响、撤销 ⇒ `256/256`）。**方法论一处**：尸体验证时 `tsc` 报了 2 个错（`'branch' is possibly 'undefined'`——注入把类型窄化打断了），但 `noEmitOnError` 为假 ⇒ **仍然 emit** ⇒ 测试跑的是注入后的代码，验证有效；反过来说，「构建失败但测试照跑」是一个**静默风险**（若注入没生效，红的原因会被误读成判据有效）。 |
 | 2026-10-15 | **第十一版：候选选择合成判据（性能 × 成本 × 噪声）**（域图 P4）。触发是域图 §3.3 G7：三个读数**都在**（性能=评测分 / 成本=轮次墙钟 / 噪声=TEB 分半复核），但**没有合成判据** ⇒「性能涨了但代价是两倍时长」在读数里**不可见**（每处单独看都是绿的）。⇒ 新增纯函数模块 `src/candidate-choice.ts`：`compareCandidates` **四态裁决**（`pick` / `indistinguishable` / `incomparable` / `cost-unjustified`，决策顺序即语义）+ `describeChoice`（四态各一句，不许合并）。**三处刻意的语义精确性**：① `noisy` 是**三态**（`true` 在带内 / `false` 明确不在 / **`null` = 噪声读数不可得**）——把「测不出噪声」当成「没有噪声」正是 TEB 要防的（它的判据建立在**四次冻结重评**上，单次评测**给不出带**）；② **缺读数 ⇒ `incomparable`**，不按缺省算（拿 0 当代替会把「不知道」变成「很差」）；③ `minGainPerCost` **无缺省值**（「多少增益配得上多少代价」是**价值取舍**，本件不代填，§2.4）。**接入点**：`rewrite_history` 报出最近两代的三要素裁决（噪声传 `null`）。**本件的诚实结论**：每代只评测一次 ⇒ 噪声不可得 ⇒ 裁决**恒为「不可比」**——这不是失败，正是判据要说的：**单次分数差不构成选择依据**。**验收**：14 条新判据 + 尸体对照（两处注入：缺读数当 0 / 去掉噪声检查 ⇒ **恰好红 5 条**、另 6 条不受影响、撤销 ⇒ 全绿）。**方法论一处（上一版那条的当场复现）**：接 `choiceLines` 时 `tsc` 又报了 6 个 `possibly 'undefined'`（`noUncheckedIndexedAccess`），而 `BUILD=2` 的同时**测试仍 269/269 全绿**——**「构建失败但测试照跑」在同一天第二次出现**，印证它确实是静默风险而非偶发。 |
 
