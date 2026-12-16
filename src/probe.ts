@@ -51,7 +51,7 @@ export const PROBE_TOOLS: ReadonlySet<string> = new Set([
   'clyan_scan', 'clyan_pulse', 'clyan_report', 'clyan_space', 'clyan_space_deep',
   'clyan_history', 'clyan_verify', 'clyan_doctor', 'clyan_app_cache', 'clyan_schedule',
   // 自我观测（探测自己也是探测）
-  'skill_signals', 'skill_marks', 'skill_extract',
+  'memory_forge_signals', 'memory_forge_marks', 'memory_forge_extract',
   'memory_stats', 'memory_health', 'memory_version', 'memory_browse', 'memory_check',
   'context_health', 'context_marks', 'prune_candidates', 'prune_stats',
   'growth_profile', 'emotion_status', 'life_core_status',
